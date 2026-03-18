@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "The ultimate open-source command center for OpenClaw operators",
-  "author": "agent-nexo",
+  "author": "EBSY / Carlos Adames",
   "license": "MIT",
   "scripts": {
     "dev": "next dev --turbopack",

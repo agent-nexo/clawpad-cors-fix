@@ -1,96 +1,71 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback } from "react";
+import React, { useState, useRef, useEffect, useCallback } from "react";
 import { Sidebar } from "@/components/layout/sidebar";
 import { Header } from "@/components/layout/header";
 import { MessageBubble } from "@/components/chat/message-bubble";
 import { ChatInput } from "@/components/chat/chat-input";
 import { useSSE } from "@/hooks/use-sse";
-import { Zap, ArrowDown } from "lucide-react";
+import { Zap, ArrowDown, MessageSquarePlus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { useSessionStore } from "@/stores/session-store";
 import type { ChatMessage, SSEStatus } from "@/types";
 
-// Demo messages for initial state
-const welcomeMessage: ChatMessage = {
-  id: "welcome",
-  role: "assistant",
-  content: `# Welcome to ClawPad 🐾
-
-Your **OpenClaw Command Center** is ready. Connect to your Gateway to start streaming events.
-
-## Quick Start
-
-\`\`\`bash
-# Set your gateway URL in settings
-GATEWAY_URL=http://localhost:8000/events
-
-# Or via Tailscale
-GATEWAY_URL=http://100.x.x.x:8000/events
-\`\`\`
-
-### Features
-- **Real-time SSE streaming** from your OpenClaw Gateway
-- **Claude-like code blocks** with syntax highlighting
-- **Interactive tool calls** — expand to see inputs/outputs
-- **4 beautiful themes** — Light, Dark, Slate, and Mono
-- **PWA support** — install on your iPhone via Tailscale
-- **Tauri desktop app** — native performance with Rust
-
-> Configure your Gateway URL in settings to connect.`,
-  timestamp: new Date(),
-  toolCalls: [
-    {
-      id: "demo-tool-1",
-      name: "exec",
-      status: "completed",
-      input: { command: "openclaw gateway status" },
-      output: "Gateway is running on :8000\nUptime: 3d 14h 22m\nConnections: 2",
-      durationMs: 142,
-    },
-  ],
-};
-
 export default function Home() {
-  const [messages, setMessages] = useState<ChatMessage[]>([welcomeMessage]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [showScrollBtn, setShowScrollBtn] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
 
-  // Gateway SSE connection (disabled until configured)
-  const gatewayUrl =
-    typeof window !== "undefined"
-      ? localStorage.getItem("clawpad-gateway-url") || ""
-      : "";
+  const {
+    activeSessionId,
+    sessions,
+    gatewayUrl,
+    gatewayToken,
+    loadSettings,
+    createSession,
+    switchSession,
+    addMessage,
+    updateLastMessage,
+  } = useSessionStore();
 
+  const activeSession = sessions.find((s) => s.id === activeSessionId);
+  const messages = React.useMemo(
+    () => activeSession?.messages || [],
+    [activeSession?.messages]
+  );
+
+  // Load settings from localStorage on mount
+  useEffect(() => {
+    loadSettings();
+  }, [loadSettings]);
+
+  // Gateway SSE connection
   const { status: sseStatus } = useSSE({
     url: gatewayUrl || "http://localhost:8000/events",
+    token: gatewayToken || undefined,
     autoConnect: !!gatewayUrl,
     events: ["content", "tool_call", "tool_result", "status"],
     onMessage: (msg) => {
       try {
         const data = JSON.parse(msg.data);
         if (msg.event === "content" && data.text) {
-          setMessages((prev) => {
-            const last = prev[prev.length - 1];
-            if (last?.isStreaming) {
-              return [
-                ...prev.slice(0, -1),
-                { ...last, content: last.content + data.text },
-              ];
-            }
-            return [
-              ...prev,
-              {
-                id: msg.id || crypto.randomUUID(),
-                role: "assistant",
-                content: data.text,
-                timestamp: new Date(),
-                isStreaming: true,
-              },
-            ];
-          });
+          const last = messages[messages.length - 1];
+          if (last?.isStreaming) {
+            updateLastMessage((m) => ({
+              ...m,
+              content: m.content + data.text,
+            }));
+          } else {
+            addMessage({
+              id: msg.id || crypto.randomUUID(),
+              role: "assistant",
+              content: data.text,
+              timestamp: new Date(),
+              isStreaming: true,
+            });
+          }
         }
       } catch {
         // Skip non-JSON messages
@@ -100,7 +75,7 @@ export default function Home() {
 
   const displayStatus: SSEStatus = gatewayUrl ? sseStatus : "disconnected";
 
-  // Auto-scroll
+  // Auto-scroll on new messages
   const scrollToBottom = useCallback(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, []);
@@ -121,23 +96,42 @@ export default function Home() {
     return () => el.removeEventListener("scroll", handler);
   }, []);
 
-  const handleSend = useCallback((content: string) => {
-    const userMessage: ChatMessage = {
-      id: crypto.randomUUID(),
-      role: "user",
-      content,
-      timestamp: new Date(),
-    };
-    setMessages((prev) => [...prev, userMessage]);
-    // TODO: Send to gateway when API is connected
-  }, []);
+  const handleSend = useCallback(
+    async (content: string) => {
+      // Auto-create session if none active
+      let sessionId = activeSessionId;
+      if (!sessionId) {
+        const session = await createSession();
+        sessionId = session.id;
+        await switchSession(sessionId);
+      }
+
+      const userMessage: ChatMessage = {
+        id: crypto.randomUUID(),
+        role: "user",
+        content,
+        timestamp: new Date(),
+      };
+      await addMessage(userMessage);
+      // TODO: Send to gateway when API is connected
+    },
+    [activeSessionId, createSession, switchSession, addMessage]
+  );
+
+  const handleCreateSession = useCallback(async () => {
+    const session = await createSession();
+    await switchSession(session.id);
+  }, [createSession, switchSession]);
 
   return (
     <div className="flex h-screen overflow-hidden bg-background">
       <Sidebar />
 
       <main className="flex flex-1 flex-col overflow-hidden">
-        <Header sseStatus={displayStatus} sessionName="Gateway Debug" />
+        <Header
+          sseStatus={displayStatus}
+          sessionName={activeSession?.name || "ClawPad"}
+        />
 
         {/* Messages area */}
         <div
@@ -145,20 +139,51 @@ export default function Home() {
           className="relative flex-1 overflow-y-auto"
         >
           <div className="mx-auto max-w-3xl space-y-6 px-4 py-6">
-            {messages.length === 0 ? (
+            {!activeSessionId ? (
+              /* Empty state — no session selected */
+              <div className="flex flex-col items-center justify-center py-24 text-center">
+                <div className="mb-6 flex h-20 w-20 items-center justify-center rounded-3xl bg-primary/10 float-animation">
+                  <Zap className="h-10 w-10 text-primary" />
+                </div>
+                <h2 className="text-2xl font-semibold tracking-tight">
+                  Welcome to ClawPad
+                </h2>
+                <p className="mt-2 max-w-md text-sm leading-relaxed text-muted-foreground">
+                  Your OpenClaw Command Center. Create a session to start
+                  streaming events from your Gateway, or type a message below.
+                </p>
+                <Button
+                  onClick={handleCreateSession}
+                  className="mt-6 gap-2"
+                  size="lg"
+                >
+                  <MessageSquarePlus className="h-5 w-5" />
+                  New Session
+                </Button>
+              </div>
+            ) : messages.length === 0 ? (
+              /* Session exists but no messages */
               <div className="flex flex-col items-center justify-center py-20 text-center">
                 <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-primary/10">
                   <Zap className="h-8 w-8 text-primary" />
                 </div>
-                <h2 className="text-xl font-semibold">No messages yet</h2>
+                <h2 className="text-xl font-semibold">
+                  {activeSession?.name}
+                </h2>
                 <p className="mt-2 max-w-sm text-sm text-muted-foreground">
-                  Connect to your OpenClaw Gateway or send a message to get
-                  started.
+                  Send a message or connect to your Gateway to start streaming.
                 </p>
               </div>
             ) : (
-              messages.map((msg) => (
-                <MessageBubble key={msg.id} message={msg} />
+              /* Messages */
+              messages.map((msg, i) => (
+                <div
+                  key={msg.id}
+                  className="message-enter"
+                  style={{ animationDelay: `${Math.min(i * 30, 300)}ms` }}
+                >
+                  <MessageBubble message={msg} />
+                </div>
               ))
             )}
             <div ref={messagesEndRef} />

@@ -98,7 +98,7 @@ export function ToolCallCard({ toolCall }: ToolCallCardProps) {
 
       {/* Expanded content */}
       {expanded && (
-        <div className="animate-in space-y-3 border-t p-4">
+        <div className="expand-in space-y-3 border-t p-4">
           {/* Input */}
           {toolCall.input && Object.keys(toolCall.input).length > 0 && (
             <div>

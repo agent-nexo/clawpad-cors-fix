@@ -13,7 +13,11 @@ interface HeaderProps {
 
 const statusConfig: Record<
   SSEStatus,
-  { icon: typeof Wifi; label: string; variant: "success" | "warning" | "destructive" | "secondary" }
+  {
+    icon: typeof Wifi;
+    label: string;
+    variant: "success" | "warning" | "destructive" | "secondary";
+  }
 > = {
   connected: { icon: Wifi, label: "Live", variant: "success" },
   connecting: { icon: Radio, label: "Connecting", variant: "warning" },
@@ -23,7 +27,7 @@ const statusConfig: Record<
 
 export function Header({
   sseStatus,
-  sessionName = "New Session",
+  sessionName = "ClawPad",
 }: HeaderProps) {
   const status = statusConfig[sseStatus];
   const StatusIcon = status.icon;

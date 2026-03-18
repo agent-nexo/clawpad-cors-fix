@@ -52,6 +52,12 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
 export function useTheme(): ThemeContextValue {
   const ctx = useContext(ThemeContext);
-  if (!ctx) throw new Error("useTheme must be used within <ThemeProvider>");
+  // During SSR prerender the context may not exist yet — return safe defaults
+  if (!ctx) {
+    return {
+      theme: "dark",
+      setTheme: () => {},
+    };
+  }
   return ctx;
 }
