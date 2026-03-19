@@ -52,6 +52,21 @@ export interface Session {
 export interface GatewayConfig {
   url: string;
   token?: string;
+  basicAuthUser?: string;
+  basicAuthPassword?: string;
   reconnectInterval?: number;
   maxRetries?: number;
+}
+
+// ─── Gateway Errors ───
+export type GatewayErrorKind =
+  | "basic_auth_failed"
+  | "gateway_token_invalid"
+  | "network_error"
+  | "unknown";
+
+export interface GatewayError {
+  kind: GatewayErrorKind;
+  message: string;
+  status?: number;
 }

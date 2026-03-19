@@ -1,20 +1,30 @@
 "use client";
 
-import React, { useState, useRef, useEffect, useCallback } from "react";
+import React, { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { Sidebar } from "@/components/layout/sidebar";
 import { Header } from "@/components/layout/header";
 import { MessageBubble } from "@/components/chat/message-bubble";
 import { ChatInput } from "@/components/chat/chat-input";
 import { useSSE } from "@/hooks/use-sse";
-import { Zap, ArrowDown, MessageSquarePlus } from "lucide-react";
+import { GatewayAPI } from "@/lib/gateway-api";
+import {
+  Zap,
+  ArrowDown,
+  MessageSquarePlus,
+  AlertTriangle,
+  Shield,
+  Key,
+  WifiOff,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { useSessionStore } from "@/stores/session-store";
-import type { ChatMessage, SSEStatus } from "@/types";
+import type { ChatMessage, GatewayError, SSEStatus } from "@/types";
 
 export default function Home() {
   const [isStreaming, setIsStreaming] = useState(false);
   const [showScrollBtn, setShowScrollBtn] = useState(false);
+  const [sendError, setSendError] = useState<GatewayError | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
 
@@ -23,6 +33,8 @@ export default function Home() {
     sessions,
     gatewayUrl,
     gatewayToken,
+    basicAuthUser,
+    basicAuthPassword,
     loadSettings,
     createSession,
     switchSession,
@@ -36,23 +48,52 @@ export default function Home() {
     [activeSession?.messages]
   );
 
+  // Memoize the Gateway API client
+  const gatewayApi = useMemo(() => {
+    if (!gatewayUrl) return null;
+    return new GatewayAPI({
+      url: gatewayUrl,
+      token: gatewayToken || undefined,
+      basicAuthUser: basicAuthUser || undefined,
+      basicAuthPassword: basicAuthPassword || undefined,
+    });
+  }, [gatewayUrl, gatewayToken, basicAuthUser, basicAuthPassword]);
+
   // Load settings from localStorage on mount
   useEffect(() => {
     loadSettings();
   }, [loadSettings]);
 
-  // Gateway SSE connection
-  const { status: sseStatus } = useSSE({
+  // Gateway SSE connection with dual auth
+  const { status: sseStatus, lastError } = useSSE({
     url: gatewayUrl || "http://localhost:8000/events",
     token: gatewayToken || undefined,
+    basicAuthUser: basicAuthUser || undefined,
+    basicAuthPassword: basicAuthPassword || undefined,
     autoConnect: !!gatewayUrl,
-    events: ["content", "tool_call", "tool_result", "status"],
+    events: ["content", "tool_call", "tool_result", "status", "stream_start", "stream_end"],
     onMessage: (msg) => {
       try {
         const data = JSON.parse(msg.data);
+
+        if (msg.event === "stream_start") {
+          setIsStreaming(true);
+          return;
+        }
+
+        if (msg.event === "stream_end") {
+          setIsStreaming(false);
+          // Mark the last assistant message as no longer streaming
+          updateLastMessage((m) => ({ ...m, isStreaming: false }));
+          return;
+        }
+
         if (msg.event === "content" && data.text) {
-          const last = messages[messages.length - 1];
-          if (last?.isStreaming) {
+          const currentSession = useSessionStore.getState().getActiveSession();
+          const msgs = currentSession?.messages || [];
+          const last = msgs[msgs.length - 1];
+
+          if (last?.role === "assistant" && last?.isStreaming) {
             updateLastMessage((m) => ({
               ...m,
               content: m.content + data.text,
@@ -65,7 +106,40 @@ export default function Home() {
               timestamp: new Date(),
               isStreaming: true,
             });
+            setIsStreaming(true);
           }
+        }
+
+        if (msg.event === "tool_call" && data.name) {
+          // Update the current assistant message with tool call info
+          updateLastMessage((m) => ({
+            ...m,
+            toolCalls: [
+              ...(m.toolCalls || []),
+              {
+                id: data.id || crypto.randomUUID(),
+                name: data.name,
+                status: "running",
+                input: data.input,
+              },
+            ],
+          }));
+        }
+
+        if (msg.event === "tool_result" && data.id) {
+          updateLastMessage((m) => ({
+            ...m,
+            toolCalls: m.toolCalls?.map((tc) =>
+              tc.id === data.id
+                ? {
+                    ...tc,
+                    status: data.error ? "error" : "completed",
+                    output: data.output,
+                    error: data.error,
+                  }
+                : tc
+            ),
+          }));
         }
       } catch {
         // Skip non-JSON messages
@@ -74,6 +148,14 @@ export default function Home() {
   });
 
   const displayStatus: SSEStatus = gatewayUrl ? sseStatus : "disconnected";
+
+  // Clear send error after a few seconds
+  useEffect(() => {
+    if (sendError) {
+      const timer = setTimeout(() => setSendError(null), 8000);
+      return () => clearTimeout(timer);
+    }
+  }, [sendError]);
 
   // Auto-scroll on new messages
   const scrollToBottom = useCallback(() => {
@@ -113,15 +195,33 @@ export default function Home() {
         timestamp: new Date(),
       };
       await addMessage(userMessage);
-      // TODO: Send to gateway when API is connected
+      setSendError(null);
+
+      // Send to gateway if connected
+      if (gatewayApi) {
+        const result = await gatewayApi.sendMessage(content, sessionId ?? undefined);
+        if (!result.ok && result.error) {
+          setSendError(result.error);
+          // Add an error message to the chat
+          await addMessage({
+            id: crypto.randomUUID(),
+            role: "system",
+            content: `⚠️ ${result.error.message}`,
+            timestamp: new Date(),
+          });
+        }
+      }
     },
-    [activeSessionId, createSession, switchSession, addMessage]
+    [activeSessionId, createSession, switchSession, addMessage, gatewayApi]
   );
 
   const handleCreateSession = useCallback(async () => {
     const session = await createSession();
     await switchSession(session.id);
   }, [createSession, switchSession]);
+
+  // Error banner for SSE connection errors
+  const connectionError = lastError || sendError;
 
   return (
     <div className="flex h-screen overflow-hidden bg-background">
@@ -132,6 +232,35 @@ export default function Home() {
           sseStatus={displayStatus}
           sessionName={activeSession?.name || "ClawPad"}
         />
+
+        {/* Connection error banner */}
+        {connectionError && displayStatus !== "connected" && (
+          <div className="border-b bg-destructive/5 px-4 py-2">
+            <div className="mx-auto flex max-w-3xl items-center gap-2">
+              {connectionError.kind === "basic_auth_failed" ? (
+                <Shield className="h-4 w-4 shrink-0 text-destructive" />
+              ) : connectionError.kind === "gateway_token_invalid" ? (
+                <Key className="h-4 w-4 shrink-0 text-destructive" />
+              ) : connectionError.kind === "network_error" ? (
+                <WifiOff className="h-4 w-4 shrink-0 text-destructive" />
+              ) : (
+                <AlertTriangle className="h-4 w-4 shrink-0 text-destructive" />
+              )}
+              <p className="flex-1 text-xs text-destructive">
+                {connectionError.message}
+              </p>
+              <span className="shrink-0 rounded-full bg-destructive/10 px-2 py-0.5 text-[10px] font-medium uppercase text-destructive">
+                {connectionError.kind === "basic_auth_failed"
+                  ? "Proxy Auth"
+                  : connectionError.kind === "gateway_token_invalid"
+                    ? "Token"
+                    : connectionError.kind === "network_error"
+                      ? "Network"
+                      : "Error"}
+              </span>
+            </div>
+          </div>
+        )}
 
         {/* Messages area */}
         <div
