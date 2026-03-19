@@ -26,8 +26,12 @@ interface SessionState {
   // Settings
   gatewayUrl: string;
   gatewayToken: string;
+  basicAuthUser: string;
+  basicAuthPassword: string;
   setGatewayUrl: (url: string) => void;
   setGatewayToken: (token: string) => void;
+  setBasicAuthUser: (user: string) => void;
+  setBasicAuthPassword: (password: string) => void;
   loadSettings: () => void;
 }
 
@@ -40,12 +44,21 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   error: null,
   gatewayUrl: "",
   gatewayToken: "",
+  basicAuthUser: "",
+  basicAuthPassword: "",
 
   loadSettings: () => {
     if (typeof window === "undefined") return;
     const url = localStorage.getItem("clawpad-gateway-url") || "";
     const token = localStorage.getItem("clawpad-gateway-token") || "";
-    set({ gatewayUrl: url, gatewayToken: token });
+    const basicUser = localStorage.getItem("clawpad-basic-auth-user") || "";
+    const basicPass = localStorage.getItem("clawpad-basic-auth-password") || "";
+    set({
+      gatewayUrl: url,
+      gatewayToken: token,
+      basicAuthUser: basicUser,
+      basicAuthPassword: basicPass,
+    });
   },
 
   setGatewayUrl: (url: string) => {
@@ -56,6 +69,16 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   setGatewayToken: (token: string) => {
     localStorage.setItem("clawpad-gateway-token", token);
     set({ gatewayToken: token });
+  },
+
+  setBasicAuthUser: (user: string) => {
+    localStorage.setItem("clawpad-basic-auth-user", user);
+    set({ basicAuthUser: user });
+  },
+
+  setBasicAuthPassword: (password: string) => {
+    localStorage.setItem("clawpad-basic-auth-password", password);
+    set({ basicAuthPassword: password });
   },
 
   fetchSessions: async () => {
