@@ -1,4 +1,9 @@
-import type { GatewayConfig, GatewayError, GatewayErrorKind, SSEMessage } from "@/types";
+import type {
+  GatewayConfig,
+  GatewayError,
+  SSEMessage,
+} from "@/types";
+import { normalizeGatewayUrl } from "@/lib/utils";
 
 export type SSEEventHandler = (message: SSEMessage) => void;
 export type SSEStatusHandler = (
@@ -6,14 +11,17 @@ export type SSEStatusHandler = (
   error?: GatewayError
 ) => void;
 
+function isTauri(): boolean {
+  return typeof window !== "undefined" && window.__TAURI__ !== undefined;
+}
+
 /**
  * Fetch-based SSE client for the OpenClaw Gateway.
  *
- * Uses fetch() + ReadableStream instead of native EventSource so we can
- * send custom headers — required for Nginx Basic Auth + Gateway Token
- * through the proxy chain:
- *
- *   Traefik (443) → Nginx (8080, Basic Auth) → Gateway (18789, Token Auth)
+ * CORS-proof architecture:
+ *   • Web   → fetch("/api/gateway/events") with config in proxy headers
+ *   • Tauri → fetch the gateway directly (no CORS in Tauri webview
+ *             when CSP connect-src allows it; falls back to proxy if needed)
  *
  * Features:
  * - Dual auth: Basic Auth header + Gateway token query param
@@ -24,8 +32,10 @@ export type SSEStatusHandler = (
 export class SSEClient {
   private abortController: AbortController | null = null;
   private config: Required<
-    Pick<GatewayConfig, "url" | "token" | "reconnectInterval" | "maxRetries"> &
-    { basicAuthUser: string; basicAuthPassword: string }
+    Pick<GatewayConfig, "url" | "token" | "reconnectInterval" | "maxRetries"> & {
+      basicAuthUser: string;
+      basicAuthPassword: string;
+    }
   >;
   private retryCount = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -36,8 +46,11 @@ export class SSEClient {
   private _lastError: GatewayError | null = null;
 
   constructor(config: GatewayConfig) {
+    // Normalize wss:// → https://, ws:// → http://
+    const normalizedUrl = normalizeGatewayUrl(config.url);
+
     this.config = {
-      url: config.url,
+      url: normalizedUrl,
       token: config.token ?? "",
       basicAuthUser: config.basicAuthUser ?? "",
       basicAuthPassword: config.basicAuthPassword ?? "",
@@ -54,16 +67,14 @@ export class SSEClient {
     return this._lastError;
   }
 
-  /**
-   * Register a handler for a specific SSE event type.
-   * Use "*" to listen to all events.
-   */
+  // ── Public API ──────────────────────────────────────────────────────
+
+  /** Register a handler for a specific SSE event type. Use "*" for all. */
   on(event: string, handler: SSEEventHandler): () => void {
     if (!this.listeners.has(event)) {
       this.listeners.set(event, new Set());
     }
     this.listeners.get(event)!.add(handler);
-
     return () => {
       this.listeners.get(event)?.delete(handler);
     };
@@ -75,73 +86,7 @@ export class SSEClient {
     return () => this.statusListeners.delete(handler);
   }
 
-  /** Build the auth headers for the proxy chain. */
-  private buildHeaders(): Record<string, string> {
-    const headers: Record<string, string> = {
-      Accept: "text/event-stream",
-      "Cache-Control": "no-cache",
-    };
-
-    // Nginx Basic Auth
-    if (this.config.basicAuthUser) {
-      const credentials = btoa(
-        `${this.config.basicAuthUser}:${this.config.basicAuthPassword}`
-      );
-      headers["Authorization"] = `Basic ${credentials}`;
-    }
-
-    // Last-Event-ID for resumption
-    if (this.lastEventId) {
-      headers["Last-Event-ID"] = this.lastEventId;
-    }
-
-    return headers;
-  }
-
-  /** Build the full URL with gateway token as query param. */
-  private buildUrl(): string {
-    const url = new URL(this.config.url);
-    if (this.config.token) {
-      url.searchParams.set("token", this.config.token);
-    }
-    if (this.lastEventId) {
-      url.searchParams.set("lastEventId", this.lastEventId);
-    }
-    return url.toString();
-  }
-
-  /** Classify HTTP errors into structured GatewayError. */
-  private classifyError(status?: number, body?: string): GatewayError {
-    if (status === 401) {
-      return {
-        kind: "basic_auth_failed",
-        message:
-          "Nginx Basic Auth failed — check your username and password.",
-        status,
-      };
-    }
-    if (status === 403) {
-      return {
-        kind: "gateway_token_invalid",
-        message:
-          "Gateway rejected the token — verify your Gateway Token is correct.",
-        status,
-      };
-    }
-    if (!status || status === 0) {
-      return {
-        kind: "network_error",
-        message: "Network error — cannot reach the gateway. Check the URL and your connection.",
-      };
-    }
-    return {
-      kind: "unknown",
-      message: body || `Unexpected error (HTTP ${status})`,
-      status,
-    };
-  }
-
-  /** Open the SSE connection using fetch + ReadableStream. */
+  /** Open the SSE connection. */
   async connect(): Promise<void> {
     this.disconnect();
     this.emitStatus("connecting");
@@ -150,10 +95,12 @@ export class SSEClient {
     this.abortController = controller;
 
     try {
-      const response = await fetch(this.buildUrl(), {
-        headers: this.buildHeaders(),
+      const { url, headers } = this.buildFetchArgs();
+
+      const response = await fetch(url, {
+        headers,
         signal: controller.signal,
-        credentials: "omit", // We handle auth ourselves via headers
+        credentials: "omit",
       });
 
       if (!response.ok) {
@@ -164,7 +111,10 @@ export class SSEClient {
         this.emitStatus("error", error);
 
         // Don't retry on auth errors — user needs to fix credentials
-        if (error.kind === "basic_auth_failed" || error.kind === "gateway_token_invalid") {
+        if (
+          error.kind === "basic_auth_failed" ||
+          error.kind === "gateway_token_invalid"
+        ) {
           this.emitStatus("disconnected", error);
           return;
         }
@@ -190,16 +140,11 @@ export class SSEClient {
 
       while (true) {
         const { done, value } = await reader.read();
-
-        if (done || controller.signal.aborted) {
-          break;
-        }
+        if (done || controller.signal.aborted) break;
 
         buffer += decoder.decode(value, { stream: true });
 
-        // Parse SSE frames from buffer
         const lines = buffer.split("\n");
-        // Keep the last incomplete line in the buffer
         buffer = lines.pop() ?? "";
 
         let currentEvent = "message";
@@ -215,7 +160,6 @@ export class SSEClient {
             currentId = line.slice(3).trim();
             this.lastEventId = currentId;
           } else if (line === "") {
-            // Empty line = end of event
             if (currentData) {
               this.handleEvent(currentEvent, currentData, currentId);
             }
@@ -233,12 +177,9 @@ export class SSEClient {
         this.scheduleReconnect();
       }
     } catch (err: unknown) {
-      if (err instanceof DOMException && err.name === "AbortError") {
-        // Intentional disconnect
-        return;
-      }
+      if (err instanceof DOMException && err.name === "AbortError") return;
 
-      const error = this.classifyError(0);
+      const error = this.classifyError(0, undefined, err);
       this._lastError = error;
       this._isConnected = false;
       this.emitStatus("error", error);
@@ -266,19 +207,128 @@ export class SSEClient {
     this.connect();
   }
 
-  // ── Internal ──
+  // ── URL & header builders ───────────────────────────────────────────
 
-  private handleEvent(event: string, data: string, id?: string): void {
-    const message: SSEMessage = {
-      id,
-      event,
-      data,
-      timestamp: new Date(),
+  /**
+   * Build the fetch URL and headers, choosing the right path based on
+   * whether we're in Tauri (direct) or web (proxy).
+   */
+  private buildFetchArgs(): { url: string; headers: Record<string, string> } {
+    if (isTauri()) {
+      return this.buildDirectArgs();
+    }
+    return this.buildProxyArgs();
+  }
+
+  /** Tauri: fetch the gateway directly (Rust webview, no CORS). */
+  private buildDirectArgs() {
+    const parsed = new URL(this.config.url);
+    // Ensure path ends with /events
+    if (!parsed.pathname.endsWith("/events")) {
+      parsed.pathname = parsed.pathname.replace(/\/+$/, "") + "/events";
+    }
+    if (this.config.token) parsed.searchParams.set("token", this.config.token);
+    if (this.lastEventId) parsed.searchParams.set("lastEventId", this.lastEventId);
+
+    const headers: Record<string, string> = {
+      Accept: "text/event-stream",
+      "Cache-Control": "no-cache",
+    };
+    if (this.config.basicAuthUser) {
+      headers["Authorization"] =
+        "Basic " +
+        btoa(`${this.config.basicAuthUser}:${this.config.basicAuthPassword}`);
+    }
+    if (this.lastEventId) {
+      headers["Last-Event-ID"] = this.lastEventId;
+    }
+
+    return { url: parsed.toString(), headers };
+  }
+
+  /** Web: fetch our own /api/gateway/events proxy route. */
+  private buildProxyArgs() {
+    // Derive the gateway base URL (without /events) for the proxy header
+    const parsed = new URL(this.config.url);
+    parsed.pathname = parsed.pathname.replace(/\/events\/?$/, "");
+    if (parsed.pathname === "/events") parsed.pathname = "";
+    const gatewayBase = parsed.origin + parsed.pathname;
+
+    const headers: Record<string, string> = {
+      Accept: "text/event-stream",
+      "Cache-Control": "no-cache",
+      "x-gateway-url": gatewayBase,
     };
 
-    // Fire specific listeners
+    if (this.config.token) {
+      headers["x-gateway-token"] = this.config.token;
+    }
+    if (this.config.basicAuthUser) {
+      headers["x-gateway-basic-user"] = this.config.basicAuthUser;
+      headers["x-gateway-basic-pass"] = this.config.basicAuthPassword;
+    }
+    if (this.lastEventId) {
+      headers["Last-Event-ID"] = this.lastEventId;
+    }
+
+    return { url: "/api/gateway/events", headers };
+  }
+
+  // ── Error classification ────────────────────────────────────────────
+
+  private classifyError(
+    status?: number,
+    body?: string,
+    nativeError?: unknown
+  ): GatewayError {
+    if (status === 401) {
+      return {
+        kind: "basic_auth_failed",
+        message: "Nginx Basic Auth failed — check your username and password.",
+        status,
+      };
+    }
+    if (status === 403) {
+      return {
+        kind: "gateway_token_invalid",
+        message:
+          "Gateway rejected the token — verify your Gateway Token is correct.",
+        status,
+      };
+    }
+    if (status === 502) {
+      return {
+        kind: "network_error",
+        message:
+          body ?? "Gateway unreachable — the proxy could not connect upstream.",
+        status,
+      };
+    }
+    if (!status || status === 0) {
+      const errMsg = nativeError instanceof Error ? nativeError.message : "";
+      let hint =
+        "Network error — cannot reach the gateway. Check the URL and your connection.";
+
+      if (errMsg.includes("Failed to fetch")) {
+        hint =
+          "Failed to fetch — the local proxy may be down, or the URL is incorrect.";
+      }
+
+      console.error("[ClawPad:SSEClient]", hint, nativeError);
+      return { kind: "network_error", message: hint };
+    }
+    return {
+      kind: "unknown",
+      message: body || `Unexpected error (HTTP ${status})`,
+      status,
+    };
+  }
+
+  // ── Internal ────────────────────────────────────────────────────────
+
+  private handleEvent(event: string, data: string, id?: string): void {
+    const message: SSEMessage = { id, event, data, timestamp: new Date() };
     this.listeners.get(event)?.forEach((h) => h(message));
-    // Fire wildcard listeners
     this.listeners.get("*")?.forEach((h) => h(message));
   }
 
@@ -294,15 +344,11 @@ export class SSEClient {
       this.emitStatus("disconnected");
       return;
     }
-
     const delay = Math.min(
       this.config.reconnectInterval * Math.pow(2, this.retryCount),
       30_000
     );
     this.retryCount++;
-
-    this.retryTimer = setTimeout(() => {
-      this.connect();
-    }, delay);
+    this.retryTimer = setTimeout(() => this.connect(), delay);
   }
 }

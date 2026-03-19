@@ -171,7 +171,11 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
               )}
             />
             <p className="mt-1 text-xs text-muted-foreground">
-              The SSE endpoint of your OpenClaw Gateway
+              The SSE endpoint of your OpenClaw Gateway.{" "}
+              <span className="text-muted-foreground/70">
+                wss:// and ws:// URLs are automatically converted to https/http.
+                Requests are proxied server-side to avoid CORS issues.
+              </span>
             </p>
           </div>
 
